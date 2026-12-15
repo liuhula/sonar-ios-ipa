@@ -1,0 +1,187 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_widget:
+        description: '打包桌面小组件（SonarWidgetExtension）'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      # 可选：在仓库 Settings → Secrets and variables → Actions 里添加 SONAR_CHKSZ_KEY。
+      # 不设置也能编译；设置了会把 Key 写进 App 的 BuildCredentials.json，请勿公开分发该产物。
+      SONAR_CHKSZ_KEY: ${{ secrets.SONAR_CHKSZ_KEY }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Show toolchain versions
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "Node: $(node --version)"
+          echo "PATH: $PATH"
+
+      - name: Compile Release for iOS
+        run: |
+          set -euo pipefail
+          # 与仓库 scripts/package-ios.sh 相同的 xcodebuild 参数；这里保留完整日志便于排查。
+          xcodebuild -quiet \
+            -project Sonar.xcodeproj \
+            -scheme Sonar \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/ios-ipa \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            build 2>&1 | tee build/xcodebuild.log
+
+      - name: Package unsigned IPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="build/ios-ipa/Build/Products/Release-iphoneos/Sonar.app"
+          test -d "$APP" || { echo "未找到构建产物: $APP" >&2; exit 1; }
+
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"
+          EXTRA=""
+          if [ "${{ inputs.include_widget }}" = "false" ]; then
+            EXTRA="-nowidget"
+            echo "按要求移除 Widget 扩展"
+          fi
+          IPA_NAME="Sonar-${VERSION}-build${BUILD_NUMBER}${EXTRA}-unsigned.ipa"
+
+          STAGE="$(mktemp -d)"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP" "$STAGE/Payload/Sonar.app"
+          if [ -n "$EXTRA" ]; then
+            rm -rf "$STAGE/Payload/Sonar.app/PlugIns"
+          fi
+
+          mkdir -p build/dist
+          ( cd "$STAGE" && zip -qry "$GITHUB_WORKSPACE/build/dist/$IPA_NAME" Payload )
+          ( cd build/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256" )
+
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION} (${BUILD_NUMBER})" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 "build/dist/$IPA_NAME" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          ls -lh build/dist
+
+      - name: Verify IPA structure
+        run: |
+          set -euo pipefail
+          IPA="build/dist/${{ steps.package.outputs.ipa_name }}"
+          rm -rf build/verify && mkdir -p build/verify
+          unzip -q "$IPA" -d build/verify
+          APP="build/verify/Payload/Sonar.app"
+          test -d "$APP"
+
+          echo "--- 架构 ---"
+          lipo -archs "$APP/Sonar"
+          echo "--- Bundle ---"
+          for key in CFBundleIdentifier CFBundleShortVersionString CFBundleVersion MinimumOSVersion; do
+            printf '%s: ' "$key"
+            /usr/libexec/PlistBuddy -c "Print :$key" "$APP/Info.plist"
+          done
+          echo "--- 内嵌扩展 ---"
+          if [ -d "$APP/PlugIns" ]; then
+            for ext in "$APP"/PlugIns/*.appex; do
+              [ -d "$ext" ] || continue
+              printf '%s -> 版本 %s (%s)\n' \
+                "$(basename "$ext")" \
+                "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ext/Info.plist")" \
+                "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ext/Info.plist")"
+            done
+          else
+            echo "（无扩展）"
+          fi
+          echo "--- 签名状态 ---"
+          if [ -d "$APP/_CodeSignature" ] || codesign -dv "$APP" >/dev/null 2>&1; then
+            echo "警告：产物意外带有签名材料"
+          else
+            echo "未签名（符合预期，安装前需自行签名）"
+          fi
+          echo "--- 是否写入构建凭据 ---"
+          if [ -f "$APP/BuildCredentials.json" ]; then
+            echo "存在 BuildCredentials.json（因配置了 SONAR_CHKSZ_KEY，请勿公开分发该 IPA）"
+          else
+            echo "无 BuildCredentials.json"
+          fi
+
+      - name: Write job summary
+        run: |
+          {
+            echo "### Sonar iOS IPA 构建完成"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 版本 | \`${{ steps.package.outputs.version }}\` |"
+            echo "| 文件 | \`${{ steps.package.outputs.ipa_name }}\` |"
+            echo "| SHA-256 | \`${{ steps.package.outputs.sha256 }}\` |"
+            echo "| 签名 | 未签名，安装前需自行签名 |"
+            echo ""
+            echo "在本次运行的 **Artifacts** 区域下载 \`Sonar-iOS-IPA\`，解压即得 IPA 与校验文件。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sonar-iOS-IPA
+          path: |
+            build/dist/*.ipa
+            build/dist/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Attach IPA to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-ipa
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Sonar-iOS-IPA
+          path: dist
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Sonar $TAG（未签名 IPA）" \
+              --notes "由 GitHub Actions 自动编译的未签名 iOS IPA；安装前请自行签名。"
+          fi
