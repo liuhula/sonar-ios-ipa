@@ -47,6 +47,7 @@ jobs:
       - name: Compile Release for iOS
         run: |
           set -euo pipefail
+          mkdir -p build
           # 与仓库 scripts/package-ios.sh 相同的 xcodebuild 参数；这里保留完整日志便于排查。
           xcodebuild -quiet \
             -project Sonar.xcodeproj \
