@@ -24,7 +24,7 @@ struct OnlinePlaylistImportView: View {
         let source: MusicSource
     }
 
-    private enum State {
+    private enum LoadState {
         case idle
         case loading
         case loaded(OnlinePlaylistPreview)
@@ -37,7 +37,7 @@ struct OnlinePlaylistImportView: View {
     @State private var input = ""
     @State private var source: MusicSource = .wy
     @State private var request: Request?
-    @State private var state: State = .idle
+    @State private var state: LoadState = .idle
     @State private var existingIDs = Set<String>()
     @State private var saveError: String?
     @FocusState private var inputFocused: Bool
